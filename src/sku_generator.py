@@ -1,9 +1,9 @@
 """
-Smart SKU Generator for Bewley Sweeper Service (Step 1 of 2).
+Smart SKU Generator for Bewley Sweeper Service.
 
-Reads a READ-ONLY copy of an exported inventory CSV, cleans messy fields,
-assigns unique human-readable Code-128-safe SKUs, and writes a new
-cross-reference file (cleaned_inventory.csv) without altering the original.
+Reads a READ-ONLY copy of an exported inventory CSV, validates headers,
+cleans messy fields, reuses existing old_id -> new_sku mappings when a
+master cleaned_inventory.csv already exists, and writes a fresh output file.
 """
 
 import csv
@@ -11,16 +11,13 @@ import logging
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
-# Configure clear, readable status logs so the operator sees what happened
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s: %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-# Allowed SKU category prefixes mapped from common messy spreadsheet labels
+REQUIRED_COLUMNS = {"old_id", "brand", "category", "product_name", "price"}
+
 CATEGORY_MAP: Dict[str, str] = {
     "vac": "VAC",
     "vacuum": "VAC",
@@ -42,22 +39,26 @@ CATEGORY_MAP: Dict[str, str] = {
     "misc": "ACC",
 }
 
+# Explicit brand overrides prevent collisions like Sanitaire vs. San Jamar
+BRAND_MAP: Dict[str, str] = {
+    "sanitaire": "SAN",
+    "san jamar": "SNJ",
+    "oreck": "ORK",
+    "o'reilly": "ORL",
+    "proteam": "PRO",
+    "crown": "CRN",
+    "3m": "3MX",
+}
+
 DEFAULT_CODE = "GEN"
 
 
 def normalize_category(raw_category: str) -> str:
-    """
-    Convert messy category text into a strict 3-letter SKU prefix.
-    Falls back to 'GEN' if blank or unrecognized.
-    """
     if not raw_category:
         return DEFAULT_CODE
-
     cleaned = raw_category.strip().lower()
     if cleaned in CATEGORY_MAP:
         return CATEGORY_MAP[cleaned]
-
-    # Partial keyword fallback handles variations like "commercial vacuums"
     if "vac" in cleaned:
         return "VAC"
     if "jan" in cleaned or "floor" in cleaned:
@@ -66,48 +67,65 @@ def normalize_category(raw_category: str) -> str:
         return "FDS"
     if "acc" in cleaned or "misc" in cleaned:
         return "ACC"
-
     return DEFAULT_CODE
 
 
 def normalize_brand_code(raw_brand: str) -> str:
-    """
-    Create a 3-character uppercase alphanumeric brand code safe for Code 128 barcodes.
-    Strips punctuation/symbols (quotes, slashes, ampersands, spaces) and falls back to 'GEN'.
-    """
     if not raw_brand:
         return DEFAULT_CODE
-
-    # Strip everything except letters and digits so scanners never hit control characters
+    lowered = raw_brand.strip().lower()
+    for name, code in BRAND_MAP.items():
+        if lowered == name or lowered.startswith(name):
+            return code
     alphanumeric = re.sub(r"[^A-Za-z0-9]", "", raw_brand).upper()
     if not alphanumeric:
         return DEFAULT_CODE
-
-    # Pad short names (like '3M') with 'X' so every brand block has uniform 3-char alignment
     return alphanumeric[:3].ljust(3, "X")
 
 
 def is_blank_row(row: Dict[str, str]) -> bool:
-    """Return True if every cell in the CSV row is empty or whitespace."""
     return all(not (value or "").strip() for value in row.values())
 
 
-def generate_skus(rows: List[Dict[str, str]]) -> Tuple[List[Dict[str, str]], int]:
-    """
-    Assign unique SKUs in the format CAT-BRAND-0001.
+def load_existing_sku_map(master_path: Path) -> Dict[str, str]:
+    """Load saved old_id -> new_sku mappings so existing shelf stickers stay stable."""
+    mapping: Dict[str, str] = {}
+    if not master_path.exists():
+        return mapping
 
-    Uses a per-(category, brand) counter AND a global seen-SKUs guard so
-    duplicate items or repeated names can never produce a duplicate SKU.
+    with master_path.open(mode="r", encoding="utf-8-sig", newline="") as infile:
+        reader = csv.DictReader(infile, skipinitialspace=True)
+        for row in reader:
+            old_id = (row.get("old_id") or "").strip()
+            new_sku = (row.get("new_sku") or "").strip()
+            if old_id and new_sku:
+                mapping[old_id] = new_sku
+    return mapping
 
-    Returns:
-        (cleaned_rows, skipped_blank_count)
-    """
+
+def validate_headers(fieldnames: Optional[List[str]]) -> None:
+    if not fieldnames:
+        raise ValueError("Input CSV appears to be empty or missing a header row.")
+    normalized = {name.strip() for name in fieldnames if name}
+    missing = sorted(REQUIRED_COLUMNS - normalized)
+    if missing:
+        raise ValueError(
+            f"Input CSV is missing required column(s): {', '.join(missing)}. "
+            f"Check capitalization and spelling (expected: {', '.join(sorted(REQUIRED_COLUMNS))})."
+        )
+
+
+def generate_skus(
+    rows: List[Dict[str, str]],
+    existing_map: Optional[Dict[str, str]] = None,
+) -> Tuple[List[Dict[str, str]], int]:
     cleaned_rows: List[Dict[str, str]] = []
     counters: Dict[Tuple[str, str], int] = defaultdict(int)
-    seen_skus = set()
+    seen_skus = set(existing_map.values()) if existing_map else set()
+    existing_map = existing_map or {}
     skipped_blanks = 0
 
-    for row_index, raw_row in enumerate(rows, start=2):  # start=2 accounts for header row
+    for row_index, raw_row in enumerate(rows, start=2):
         if is_blank_row(raw_row):
             skipped_blanks += 1
             logger.info("Row %d: Blank row detected and safely skipped.", row_index)
@@ -122,14 +140,17 @@ def generate_skus(rows: List[Dict[str, str]]) -> Tuple[List[Dict[str, str]], int
         cat_code = normalize_category(raw_category)
         brand_code = normalize_brand_code(raw_brand)
 
-        # Increment sequence number until guaranteed unique
-        key = (cat_code, brand_code)
-        while True:
-            counters[key] += 1
-            candidate_sku = f"{cat_code}-{brand_code}-{counters[key]:04d}"
-            if candidate_sku not in seen_skus:
-                seen_skus.add(candidate_sku)
-                break
+        # Reuse locked-in SKU if this old_id was already assigned in a previous run
+        if old_id and old_id in existing_map:
+            candidate_sku = existing_map[old_id]
+        else:
+            key = (cat_code, brand_code)
+            while True:
+                counters[key] += 1
+                candidate_sku = f"{cat_code}-{brand_code}-{counters[key]:04d}"
+                if candidate_sku not in seen_skus:
+                    seen_skus.add(candidate_sku)
+                    break
 
         cleaned_rows.append(
             {
@@ -147,11 +168,11 @@ def generate_skus(rows: List[Dict[str, str]]) -> Tuple[List[Dict[str, str]], int
     return cleaned_rows, skipped_blanks
 
 
-def process_inventory_csv(input_path: Path, output_path: Path) -> Tuple[int, int]:
-    """
-    Safely read from input_path and write the cross-reference table to output_path.
-    Refuses to overwrite the source file in place.
-    """
+def process_inventory_csv(
+    input_path: Path,
+    output_path: Path,
+    master_map_path: Optional[Path] = None,
+) -> Tuple[int, int]:
     resolved_in = input_path.resolve()
     resolved_out = output_path.resolve()
 
@@ -159,20 +180,19 @@ def process_inventory_csv(input_path: Path, output_path: Path) -> Tuple[int, int
         raise ValueError(
             "Safety block: Output file path cannot be the same as the input file path."
         )
-
     if not resolved_in.exists():
         raise FileNotFoundError(
             f"Input file not found: {resolved_in}. Please place a COPY of your CSV there."
         )
 
-    # utf-8-sig automatically strips Excel's hidden BOM marker if present
+    existing_map = load_existing_sku_map(master_map_path or resolved_out)
+
     with resolved_in.open(mode="r", encoding="utf-8-sig", newline="") as infile:
-        reader = csv.DictReader(infile)
-        if not reader.fieldnames:
-            raise ValueError("Input CSV appears to be empty or missing a header row.")
+        reader = csv.DictReader(infile, skipinitialspace=True)
+        validate_headers(reader.fieldnames)
         raw_rows = list(reader)
 
-    cleaned_rows, skipped_blanks = generate_skus(raw_rows)
+    cleaned_rows, skipped_blanks = generate_skus(raw_rows, existing_map=existing_map)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
@@ -201,6 +221,7 @@ def process_inventory_csv(input_path: Path, output_path: Path) -> Tuple[int, int
 
 if __name__ == "__main__":
     base_dir = Path(__file__).resolve().parent.parent
-    raw_file = base_dir / "data" / "raw_inventory.csv"
-    clean_file = base_dir / "data" / "cleaned_inventory.csv"
-    process_inventory_csv(raw_file, clean_file)
+    process_inventory_csv(
+        base_dir / "data" / "raw_inventory.csv",
+        base_dir / "data" / "cleaned_inventory.csv",
+    )
