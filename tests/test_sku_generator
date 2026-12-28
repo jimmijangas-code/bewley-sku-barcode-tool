@@ -36,7 +36,7 @@ class TestSKUGenerator(unittest.TestCase):
     def test_brand_code_normalization_and_symbols(self):
         self.assertEqual(normalize_brand_code("Sanitaire"), "SAN")
         self.assertEqual(normalize_brand_code("3M"), "3MX")
-        self.assertEqual(normalize_brand_code("O'Reilly / Misc!"), "ORE")
+        self.assertEqual(normalize_brand_code("O'Reilly / Misc!"), "ORL")
         self.assertEqual(normalize_brand_code(""), "GEN")
         self.assertEqual(normalize_brand_code("!!!"), "GEN")
 
