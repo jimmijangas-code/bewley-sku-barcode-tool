@@ -1,9 +1,10 @@
 """
 Smart SKU Generator for Bewley Sweeper Service.
 
-Reads a READ-ONLY copy of an exported inventory CSV, validates headers,
-cleans messy fields, reuses existing old_id -> new_sku mappings when a
-master cleaned_inventory.csv already exists, and writes a fresh output file.
+Reads a READ-ONLY copy of an exported inventory CSV, trims header spaces,
+validates required columns, blocks duplicate old_ids, records every
+assigned old_id -> new_sku pair permanently in data/sku_map.csv (never
+dropping removed items), and writes a fresh cleaned_inventory.csv.
 """
 
 import csv
@@ -87,20 +88,31 @@ def is_blank_row(row: Dict[str, str]) -> bool:
     return all(not (value or "").strip() for value in row.values())
 
 
-def load_existing_sku_map(master_path: Path) -> Dict[str, str]:
-    """Load saved old_id -> new_sku mappings so existing shelf stickers stay stable."""
+def load_sku_map(map_path: Path) -> Dict[str, str]:
+    """Load the permanent old_id -> new_sku registry (never drops deleted items)."""
     mapping: Dict[str, str] = {}
-    if not master_path.exists():
+    if not map_path.exists():
         return mapping
 
-    with master_path.open(mode="r", encoding="utf-8-sig", newline="") as infile:
+    with map_path.open(mode="r", encoding="utf-8-sig", newline="") as infile:
         reader = csv.DictReader(infile, skipinitialspace=True)
+        reader.fieldnames = [n.strip() for n in reader.fieldnames or []]
         for row in reader:
             old_id = (row.get("old_id") or "").strip()
             new_sku = (row.get("new_sku") or "").strip()
             if old_id and new_sku:
                 mapping[old_id] = new_sku
     return mapping
+
+
+def save_sku_map(map_path: Path, mapping: Dict[str, str]) -> None:
+    """Persist every old_id -> new_sku pair ever assigned."""
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    with map_path.open(mode="w", encoding="utf-8", newline="") as outfile:
+        writer = csv.DictWriter(outfile, fieldnames=["old_id", "new_sku"])
+        writer.writeheader()
+        for old_id, new_sku in mapping.items():
+            writer.writerow({"old_id": old_id, "new_sku": new_sku})
 
 
 def validate_headers(fieldnames: Optional[List[str]]) -> None:
@@ -121,8 +133,9 @@ def generate_skus(
 ) -> Tuple[List[Dict[str, str]], int]:
     cleaned_rows: List[Dict[str, str]] = []
     counters: Dict[Tuple[str, str], int] = defaultdict(int)
-    seen_skus = set(existing_map.values()) if existing_map else set()
-    existing_map = existing_map or {}
+    sku_map: Dict[str, str] = dict(existing_map) if existing_map else {}
+    seen_skus = set(sku_map.values())
+    seen_old_ids = set()
     skipped_blanks = 0
 
     for row_index, raw_row in enumerate(rows, start=2):
@@ -132,6 +145,14 @@ def generate_skus(
             continue
 
         old_id = (raw_row.get("old_id") or "").strip()
+        if old_id:
+            if old_id in seen_old_ids:
+                raise ValueError(
+                    f"Duplicate old_id '{old_id}' found at row {row_index}. "
+                    "Fix duplicate IDs in your spreadsheet before generating SKUs."
+                )
+            seen_old_ids.add(old_id)
+
         raw_brand = (raw_row.get("brand") or "").strip()
         raw_category = (raw_row.get("category") or "").strip()
         product_name = (raw_row.get("product_name") or "").strip()
@@ -140,9 +161,9 @@ def generate_skus(
         cat_code = normalize_category(raw_category)
         brand_code = normalize_brand_code(raw_brand)
 
-        # Reuse locked-in SKU if this old_id was already assigned in a previous run
-        if old_id and old_id in existing_map:
-            candidate_sku = existing_map[old_id]
+        # Reuse permanent SKU if this old_id was ever assigned before
+        if old_id and old_id in sku_map:
+            candidate_sku = sku_map[old_id]
         else:
             key = (cat_code, brand_code)
             while True:
@@ -151,6 +172,8 @@ def generate_skus(
                 if candidate_sku not in seen_skus:
                     seen_skus.add(candidate_sku)
                     break
+            if old_id:
+                sku_map[old_id] = candidate_sku
 
         cleaned_rows.append(
             {
@@ -164,6 +187,10 @@ def generate_skus(
                 "price": price,
             }
         )
+
+    # Mutate caller's dict in place only if one was passed in
+    if existing_map is not None:
+        existing_map.update(sku_map)
 
     return cleaned_rows, skipped_blanks
 
@@ -185,14 +212,16 @@ def process_inventory_csv(
             f"Input file not found: {resolved_in}. Please place a COPY of your CSV there."
         )
 
-    existing_map = load_existing_sku_map(master_map_path or resolved_out)
+    map_path = (master_map_path or (resolved_out.parent / "sku_map.csv")).resolve()
+    sku_map = load_sku_map(map_path)
 
     with resolved_in.open(mode="r", encoding="utf-8-sig", newline="") as infile:
         reader = csv.DictReader(infile, skipinitialspace=True)
+        reader.fieldnames = [n.strip() for n in reader.fieldnames or []]
         validate_headers(reader.fieldnames)
         raw_rows = list(reader)
 
-    cleaned_rows, skipped_blanks = generate_skus(raw_rows, existing_map=existing_map)
+    cleaned_rows, skipped_blanks = generate_skus(raw_rows, existing_map=sku_map)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
@@ -210,11 +239,15 @@ def process_inventory_csv(
         writer.writeheader()
         writer.writerows(cleaned_rows)
 
+    save_sku_map(map_path, sku_map)
+
     logger.info(
-        "Success! Wrote %d clean items to %s (skipped %d blank rows).",
+        "Success! Wrote %d clean items to %s (skipped %d blank rows, %d total SKUs recorded in %s).",
         len(cleaned_rows),
         resolved_out,
         skipped_blanks,
+        len(sku_map),
+        map_path,
     )
     return len(cleaned_rows), skipped_blanks
 
@@ -224,4 +257,5 @@ if __name__ == "__main__":
     process_inventory_csv(
         base_dir / "data" / "raw_inventory.csv",
         base_dir / "data" / "cleaned_inventory.csv",
+        base_dir / "data" / "sku_map.csv",
     )
