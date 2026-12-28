@@ -146,7 +146,7 @@ def generate_skus(
 
         old_id = (raw_row.get("old_id") or "").strip()
         if not old_id:
-    raise ValueError(f"Missing old_id at row {row_index}.")
+            raise ValueError(f"Missing old_id at row {row_index}.")
         if old_id:
             if old_id in seen_old_ids:
                 raise ValueError(
