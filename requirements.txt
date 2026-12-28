@@ -1,4 +1,1 @@
-# External dependencies for Step 2 (PDF & Barcode Label Generation)
-python-barcode==0.15.1   # Generates standard Code 128 barcode graphics compatible with USB scanners
-Pillow==10.4.0           # Required by python-barcode to render clean image assets before embedding in PDF
-reportlab==4.2.5         # Builds print-ready multi-label PDF sheets (printable_labels.pdf)
+reportlab==4.2.5
